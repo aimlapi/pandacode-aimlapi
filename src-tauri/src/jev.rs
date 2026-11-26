@@ -36,8 +36,8 @@ pub struct Settings {
     pub enabled: bool,
     #[serde(default)]
     pub decisions_enabled: bool,
-    /// "typesafe" (default), "openrouter" (key in `secret_store`), or "laya" (user-run
-    /// loopback server, no key).
+    /// "typesafe" (default), "openrouter" or "aimlapi" (keys in `secret_store`), or "laya"
+    /// (user-run loopback server, no key).
     #[serde(default = "default_provider")]
     pub decision_provider: String,
     #[serde(default)]
@@ -77,6 +77,10 @@ const OPENROUTER_ACCOUNT: &str = "openrouter";
 fn openrouter_key() -> Option<String> {
     crate::secret_store::get(SECRET_SERVICE, OPENROUTER_ACCOUNT)
 }
+const AIMLAPI_ACCOUNT: &str = "aimlapi";
+fn aimlapi_key() -> Option<String> {
+    crate::secret_store::get(SECRET_SERVICE, AIMLAPI_ACCOUNT)
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Saved {
@@ -95,6 +99,7 @@ pub struct Configuration {
     typesafe_key_saved: bool,
     text_key_saved: bool,
     openrouter_key_saved: bool,
+    aimlapi_key_saved: bool,
 }
 impl From<&Saved> for Configuration {
     fn from(saved: &Saved) -> Self {
@@ -103,6 +108,7 @@ impl From<&Saved> for Configuration {
             typesafe_key_saved: !saved.typesafe_key.is_empty(),
             text_key_saved: !saved.text_key.is_empty(),
             openrouter_key_saved: openrouter_key().is_some(),
+            aimlapi_key_saved: aimlapi_key().is_some(),
         }
     }
 }
@@ -290,6 +296,10 @@ pub(crate) fn decision_credentials() -> Result<(bool, String, crate::jev_decisio
             openrouter_key().unwrap_or_default(),
             Provider::OpenRouter { model: settings.decision_model.clone() },
         ),
+        "aimlapi" => (
+            aimlapi_key().unwrap_or_default(),
+            Provider::AimlApi { model: settings.decision_model.clone() },
+        ),
         "laya" => (
             String::new(),
             Provider::Laya { endpoint: crate::jev_decisions::laya_endpoint(&settings.decision_base_url)? },
@@ -441,13 +451,14 @@ fn validate_saved(mut saved: Saved) -> Result<Saved> {
     saved.settings.decision_model = saved.settings.decision_model.trim().into();
     match saved.settings.decision_provider.as_str() {
         "typesafe" => saved.settings.decision_model.clear(),
-        "openrouter" => {
+        provider @ ("openrouter" | "aimlapi") => {
+            let name = if provider == "aimlapi" { "AI/ML API" } else { "OpenRouter" };
             let model = &saved.settings.decision_model;
             if model.len() > 200 || model.chars().any(char::is_control) {
-                return Err("Choose a valid OpenRouter decision model.".into());
+                return Err(format!("Choose a valid {name} decision model."));
             }
             if model.is_empty() && saved.settings.decisions_enabled {
-                return Err("Choose an OpenRouter decision model.".into());
+                return Err(format!("Choose an {name} decision model."));
             }
         }
         "laya" => {
@@ -455,7 +466,9 @@ fn validate_saved(mut saved: Saved) -> Result<Saved> {
             saved.settings.decision_base_url =
                 crate::jev_decisions::laya_base_url(&saved.settings.decision_base_url)?;
         }
-        _ => return Err("Choose TypeSafe, OpenRouter, or Local Laya for decisions.".into()),
+        _ => {
+            return Err("Choose TypeSafe, OpenRouter, AI/ML API, or Local Laya for decisions.".into())
+        }
     }
     saved.typesafe_key = key(saved.typesafe_key)?;
     saved.text_key = key(saved.text_key)?;
@@ -533,6 +546,7 @@ pub async fn jev_save_configuration(
     typesafe_key: Option<String>,
     text_key: Option<String>,
     openrouter_key: Option<String>,
+    aimlapi_key: Option<String>,
 ) -> Result<Configuration> {
     crate::blocking(move || {
         let mut state = runtime()?;
@@ -551,8 +565,12 @@ pub async fn jev_save_configuration(
         }
         let next = validate_saved(next)?;
         let openrouter_key = openrouter_key.map(key).transpose()?;
+        let aimlapi_key = aimlapi_key.map(key).transpose()?;
         if decision_needs_key(&next, &openrouter_key) {
             return Err("Add your OpenRouter API key to use it for decisions.".into());
+        }
+        if aimlapi_needs_key(&next, &aimlapi_key) {
+            return Err("Add your AI/ML API key to use it for decisions.".into());
         }
         private_write(
             &state.dir.join("settings.json"),
@@ -561,6 +579,11 @@ pub async fn jev_save_configuration(
         match openrouter_key.as_deref() {
             Some("") => crate::secret_store::remove(SECRET_SERVICE, OPENROUTER_ACCOUNT),
             Some(value) => crate::secret_store::set(SECRET_SERVICE, OPENROUTER_ACCOUNT, value)?,
+            None => {}
+        }
+        match aimlapi_key.as_deref() {
+            Some("") => crate::secret_store::remove(SECRET_SERVICE, AIMLAPI_ACCOUNT),
+            Some(value) => crate::secret_store::set(SECRET_SERVICE, AIMLAPI_ACCOUNT, value)?,
             None => {}
         }
         if !next.settings.enabled {
@@ -582,6 +605,15 @@ fn decision_needs_key(next: &Saved, incoming: &Option<String>) -> bool {
         && match incoming.as_deref() {
             Some(value) => value.is_empty(),
             None => openrouter_key().is_none(),
+        }
+}
+// Decisions on AI/ML API need a key, either already saved or arriving with this save.
+fn aimlapi_needs_key(next: &Saved, incoming: &Option<String>) -> bool {
+    next.settings.decisions_enabled
+        && next.settings.decision_provider == "aimlapi"
+        && match incoming.as_deref() {
+            Some(value) => value.is_empty(),
+            None => aimlapi_key().is_none(),
         }
 }
 #[tauri::command]
@@ -1803,6 +1835,10 @@ mod tests {
         assert!(with("openrouter", "", false, "").is_ok());
         assert_eq!(with("openrouter", " vendor/model ", true, "").unwrap().settings.decision_model, "vendor/model");
         assert!(with("other", "", false, "").is_err());
+        assert!(with("aimlapi", "", true, "").is_err());
+        assert!(with("aimlapi", "", false, "").is_ok());
+        assert_eq!(with("aimlapi", " google/gemini-3.1-flash-lite ", true, "").unwrap().settings.decision_model, "google/gemini-3.1-flash-lite");
+        assert!(with("aimlapi", "bad\nmodel", true, "").is_err());
         assert!(with("laya", "ignored", true, "").is_err());
         assert_eq!(with("laya", "ignored", true, "http://127.0.0.1:8000/").unwrap().settings.decision_base_url, "http://127.0.0.1:8000");
         assert_eq!(with("laya", "ignored", true, " http://localhost:8123 ").unwrap().settings.decision_base_url, "http://localhost:8123");
@@ -1814,6 +1850,13 @@ mod tests {
         assert!(!decision_needs_key(&saved, &Some("sk-or-test".into())));
         let local = Saved { settings: Settings { decisions_enabled: true, decision_provider: "laya".into(), decision_base_url: "http://127.0.0.1:8000".into(), ..Settings::default() }, ..Saved::default() };
         assert!(!decision_needs_key(&local, &None));
+        let aiml = Saved { settings: Settings { decisions_enabled: true, decision_provider: "aimlapi".into(), decision_model: "v/m".into(), ..Settings::default() }, ..Saved::default() };
+        assert!(aimlapi_needs_key(&aiml, &None));
+        assert!(aimlapi_needs_key(&aiml, &Some(String::new())));
+        assert!(!aimlapi_needs_key(&aiml, &Some("aiml-test".into())));
+        // An OpenRouter key never satisfies AI/ML API, and the reverse.
+        assert!(!decision_needs_key(&aiml, &None));
+        assert!(!aimlapi_needs_key(&saved, &None));
     }
     #[test]
     fn verifies_assertions_instead_of_model_done() {

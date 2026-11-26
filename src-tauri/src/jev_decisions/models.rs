@@ -1,9 +1,14 @@
 //! Decision models a user can pick in Jev settings. TypeSafe's and the local Laya list are
-//! built in; OpenRouter's public catalog is fetched only when the dropdown opens for it.
+//! built in; OpenRouter's and AI/ML API's public catalogs are fetched only when the dropdown
+//! opens for that provider.
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const OPENROUTER_MODELS: &str = "https://openrouter.ai/api/v1/models";
+/// `include=all` adds `capabilities`; the plain list has only ids and types.
+const AIMLAPI_MODELS: &str = "https://api.aimlapi.com/v1/models?include=all";
+/// The only AI/ML API model type that speaks OpenAI chat completions.
+const AIMLAPI_CHAT: &str = "openai/chat-completions";
 const MAX_CATALOG: usize = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(12);
 
@@ -62,36 +67,94 @@ fn parse(bytes: &[u8]) -> Result<Vec<DecisionModel>, String> {
     Ok(models)
 }
 
+#[derive(Deserialize)]
+struct AimlCatalog {
+    data: Vec<AimlEntry>,
+}
+#[derive(Deserialize)]
+struct AimlEntry {
+    id: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+    #[serde(default)]
+    info: Option<AimlInfo>,
+    #[serde(default)]
+    capabilities: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+struct AimlInfo {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+// Keeps chat-completions models that report structured output, the JSON mode Jev relies on.
+// Image, video, speech and Responses-only models never qualify.
+fn parse_aimlapi(bytes: &[u8]) -> Result<Vec<DecisionModel>, String> {
+    let catalog: AimlCatalog = serde_json::from_slice(bytes)
+        .map_err(|_| "AI/ML API returned an unreadable model list.".to_string())?;
+    let mut models: Vec<_> = catalog
+        .data
+        .into_iter()
+        .filter(|entry| {
+            entry.kind == AIMLAPI_CHAT
+                && !entry.id.is_empty()
+                && entry.id.len() <= 200
+                && !entry.id.chars().any(char::is_control)
+                && entry.capabilities.as_deref().is_some_and(|list| list.iter().any(|c| c == "structured_output"))
+        })
+        .map(|entry| DecisionModel {
+            name: entry
+                .info
+                .and_then(|info| info.name)
+                .filter(|n| !n.is_empty() && n.len() <= 200 && !n.chars().any(char::is_control))
+                .unwrap_or_else(|| entry.id.clone()),
+            id: entry.id,
+        })
+        .collect();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
+    Ok(models)
+}
+
 async fn fetch(url: &str) -> Result<Vec<DecisionModel>, String> {
+    parse(&download(url, "OpenRouter").await?)
+}
+
+async fn fetch_aimlapi(url: &str) -> Result<Vec<DecisionModel>, String> {
+    parse_aimlapi(&download(url, "AI/ML API").await?)
+}
+
+async fn download(url: &str, label: &str) -> Result<Vec<u8>, String> {
     let mut response = super::api::client()?
         .get(url)
         .timeout(TIMEOUT)
         .send()
         .await
-        .map_err(|_| "Could not reach OpenRouter. Try Refresh.".to_string())?;
+        .map_err(|_| format!("Could not reach {label}. Try Refresh."))?;
     if !response.status().is_success() {
-        return Err("OpenRouter could not list models. Try Refresh.".into());
+        return Err(format!("{label} could not list models. Try Refresh."));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| "OpenRouter's model list was interrupted. Try Refresh.".to_string())?
+        .map_err(|_| format!("{label}'s model list was interrupted. Try Refresh."))?
     {
         if bytes.len() + chunk.len() > MAX_CATALOG {
-            return Err("OpenRouter's model list was too large.".into());
+            return Err(format!("{label}'s model list was too large."));
         }
         bytes.extend_from_slice(&chunk);
     }
-    parse(&bytes)
+    Ok(bytes)
 }
 
 pub(crate) async fn list(provider: &str) -> Result<Vec<DecisionModel>, String> {
     match provider {
         "typesafe" => Ok(typesafe()),
         "openrouter" => fetch(OPENROUTER_MODELS).await,
+        "aimlapi" => fetch_aimlapi(AIMLAPI_MODELS).await,
         "laya" => Ok(laya()),
-        _ => Err("Choose TypeSafe, OpenRouter, or Local Laya.".into()),
+        _ => Err("Choose TypeSafe, OpenRouter, AI/ML API, or Local Laya.".into()),
     }
 }
 
@@ -132,5 +195,41 @@ mod tests {
         assert_eq!(fetch(&url).await.unwrap().len(), 2);
         assert!(!server.await.unwrap().contains("authorization"));
         assert!(list("other").await.is_err());
+    }
+
+    const AIML_CATALOG: &str = r#"{"data":[
+        {"id":"vendor/json-chat","type":"openai/chat-completions","info":{"name":"JSON Chat"},"capabilities":["streaming","structured_output","tools"]},
+        {"id":"vendor/plain-chat","type":"openai/chat-completions","info":{"name":"Plain"},"capabilities":["streaming","tools"]},
+        {"id":"vendor/no-caps","type":"openai/chat-completions"},
+        {"id":"vendor/image","type":"openai/image-generations","capabilities":["structured_output"]},
+        {"id":"vendor/responses","type":"openai/responses/submit","capabilities":["structured_output"]},
+        {"id":"a/structured","type":"openai/chat-completions","capabilities":["structured_output"]}]}"#;
+
+    #[test]
+    fn aimlapi_keeps_only_json_capable_chat_models() {
+        let models = parse_aimlapi(AIML_CATALOG.as_bytes()).unwrap();
+        assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["a/structured", "vendor/json-chat"]);
+        assert_eq!(models[0].name, "a/structured");
+        assert_eq!(models[1].name, "JSON Chat");
+        assert!(parse_aimlapi(b"nope").is_err());
+        assert_eq!(AIMLAPI_MODELS, "https://api.aimlapi.com/v1/models?include=all");
+    }
+
+    #[tokio::test]
+    async fn aimlapi_catalog_is_fetched_without_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/models?include=all", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 4096];
+            let n = stream.read(&mut buffer).await.unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{AIML_CATALOG}", AIML_CATALOG.len());
+            stream.write_all(head.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buffer[..n]).to_ascii_lowercase()
+        });
+        assert_eq!(fetch_aimlapi(&url).await.unwrap().len(), 2);
+        let request = server.await.unwrap();
+        assert!(request.starts_with("get /v1/models?include=all "));
+        assert!(!request.contains("authorization"));
     }
 }

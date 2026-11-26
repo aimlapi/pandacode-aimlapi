@@ -67,6 +67,17 @@ OpenRouter it fetches the public `https://openrouter.ai/api/v1/models` catalog
 `supported_parameters` include `response_format` or `structured_outputs`.
 Nothing contacts OpenRouter until you pick it.
 
+**AI/ML API (optional).** AI/ML API works the same way as OpenRouter: the same
+JSON-mode chat completion and validation, posted to
+`https://api.aimlapi.com/v1/chat/completions` with your AI/ML API key as a
+bearer token. The key has its own slot in the app secret store, so an OpenRouter
+key is never sent to AI/ML API or the other way round. The model menu fetches the
+public `https://api.aimlapi.com/v1/models?include=all` catalog (no key sent) only
+when you open the menu or press Refresh, and keeps `openai/chat-completions`
+models whose `capabilities` include `structured_output`. Like every hosted
+decision call it refuses redirects, so the key never reaches another host.
+Nothing contacts AI/ML API until you pick it.
+
 **Local Laya (optional).** Decision assistance can also call a decision server
 you run on this device instead of a hosted provider. Choose **Local Laya**, keep
 the loopback URL at its default `http://127.0.0.1:8000`, and start a server that
@@ -82,8 +93,8 @@ probability validation rules as TypeSafe's; the one difference is that a local
 server names its own model instead of the pinned `jev-1.13.0`. The URL you save
 is normalized and must be a loopback address (localhost, ::1, or 127.0.0.0/8)
 without credentials, query parameters, or fragments. A local decision
-that cannot complete fails visibly and never falls back to TypeSafe or
-OpenRouter. **Check setup** runs one real local evaluation to verify the server.
+that cannot complete fails visibly and never falls back to TypeSafe,
+OpenRouter or AI/ML API. **Check setup** runs one real local evaluation to verify the server.
 Browser tests can use the same local decisions (the runner redirects their
 decision calls to your server), but their text helper still needs its own key
 and provider, and page text still goes to that text model.

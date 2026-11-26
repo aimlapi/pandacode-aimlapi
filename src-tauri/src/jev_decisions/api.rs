@@ -16,6 +16,7 @@ pub(super) const MODEL: &str = "jev-1.13.0";
 pub(super) const LAYA_MODEL: &str = "laya-system-one";
 const ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
 const OPENROUTER_ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
+const AIMLAPI_ENDPOINT: &str = "https://api.aimlapi.com/v1/chat/completions";
 const LAYA_PATH: &str = "/v1/systemone";
 /// A local server may load its model on the first request; hosted calls keep the tight deadline.
 const LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,6 +34,8 @@ static CALLS: Semaphore = Semaphore::const_new(2);
 pub(crate) enum Provider {
     TypeSafe,
     OpenRouter { model: String },
+    /// AI/ML API's OpenAI-compatible chat completions; same JSON-mode body as OpenRouter.
+    AimlApi { model: String },
     /// A user-run loopback server speaking the same `systemone` contract, such as
     /// `laya-serve`; `endpoint` is the full URL. It takes no API key and never falls back.
     Laya { endpoint: String },
@@ -42,6 +45,7 @@ impl Provider {
         match self {
             Self::TypeSafe => "TypeSafe",
             Self::OpenRouter { .. } => "OpenRouter",
+            Self::AimlApi { .. } => "AI/ML API",
             Self::Laya { .. } => "Local Laya",
         }
     }
@@ -49,6 +53,7 @@ impl Provider {
         match self {
             Self::TypeSafe => ENDPOINT,
             Self::OpenRouter { .. } => OPENROUTER_ENDPOINT,
+            Self::AimlApi { .. } => AIMLAPI_ENDPOINT,
             Self::Laya { endpoint } => endpoint,
         }
     }
@@ -213,7 +218,9 @@ async fn evaluate_at(
     }
     let body = match provider {
         Provider::TypeSafe => request_body(state, &questions)?,
-        Provider::OpenRouter { model } => openrouter_body(model, state, &questions)?,
+        Provider::OpenRouter { model } | Provider::AimlApi { model } => {
+            openrouter_body(model, state, &questions)?
+        }
         Provider::Laya { .. } => laya_body(state, &questions)?,
     };
     let _permit = CALLS
@@ -252,7 +259,9 @@ async fn evaluate_at(
         }
         match provider {
             Provider::TypeSafe => validate_response(&bytes, &questions, MODEL),
-            Provider::OpenRouter { model } => validate_openrouter(&bytes, &questions, model),
+            Provider::OpenRouter { model } | Provider::AimlApi { model } => {
+                validate_openrouter(&bytes, &questions, model)
+            }
             Provider::Laya { .. } => validate_laya(&bytes, &questions),
         }
     };
@@ -1059,6 +1068,58 @@ mod tests {
         assert!(!body.contains("or-fixture-key"));
         assert_eq!(serde_json::from_str::<Value>(body).unwrap()["model"], "vendor/model");
         assert_eq!(OPENROUTER_ENDPOINT, "https://openrouter.ai/api/v1/chat/completions");
+    }
+
+    #[tokio::test]
+    async fn aimlapi_posts_a_json_mode_chat_completion_with_the_bearer_key() {
+        let _serial = NETWORK_TEST.lock().await;
+        let answers = json!({"answers": response()["answers"]}).to_string();
+        let (endpoint, server) = fixture(200, completion(&answers), Duration::ZERO).await;
+        let provider = Provider::AimlApi { model: "vendor/model".into() };
+        let value = evaluate_at("aiml-fixture-key", "Synthetic", questions(), stopped(), &provider, endpoint)
+            .await
+            .unwrap();
+        assert_eq!(value.model, "vendor/model");
+        let request = server.await.unwrap();
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(headers.to_ascii_lowercase().contains("authorization: bearer aiml-fixture-key"));
+        assert!(!body.contains("aiml-fixture-key"));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["model"], "vendor/model");
+        assert_eq!(body["response_format"]["type"], "json_object");
+        // The key only ever goes to the exact AI/ML API host, over HTTPS.
+        let live = reqwest::Url::parse(Endpoint::Live.url(&provider)).unwrap();
+        assert_eq!(live.scheme(), "https");
+        assert_eq!(live.host_str(), Some("api.aimlapi.com"));
+        assert_eq!(live.as_str(), "https://api.aimlapi.com/v1/chat/completions");
+        assert_eq!(provider.name(), "AI/ML API");
+        assert!(!provider.local());
+    }
+
+    #[tokio::test]
+    async fn aimlapi_key_does_not_follow_a_redirect_to_another_host() {
+        let _serial = NETWORK_TEST.lock().await;
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = format!("http://{}/v1/chat/completions", other.local_addr().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0_u8; 64 * 1024];
+            let n = stream.read(&mut buffer).await.unwrap();
+            let head = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            stream.write_all(head.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buffer[..n]).to_ascii_lowercase()
+        });
+        let provider = Provider::AimlApi { model: "vendor/model".into() };
+        let endpoint = Endpoint::Fixture { url, timeout: Duration::from_secs(2) };
+        let error = evaluate_at("aiml-redirect-key", "Synthetic", questions(), stopped(), &provider, endpoint)
+            .await
+            .unwrap_err();
+        assert!(!error.contains("aiml-redirect-key"));
+        assert!(server.await.unwrap().contains("authorization: bearer aiml-redirect-key"));
+        // The redirect target never receives a connection, so the key cannot leak there.
+        assert!(tokio::time::timeout(Duration::from_millis(300), other.accept()).await.is_err());
     }
 
     #[tokio::test]

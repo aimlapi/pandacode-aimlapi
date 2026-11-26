@@ -133,6 +133,29 @@ test('OpenRouter decisions list models only when the menu opens and send the key
   expect(saved.openrouterKey).toBe('fake-openrouter-test-key');
   await expect(page.locator('#jev-openrouter-key')).toHaveValue('');
 });
+test('AI/ML API decisions list models only when the menu opens and send only their own key', async ({ page }) => {
+  await installProbe(page, true);
+  await settings(page);
+  const models = async (provider: string) => (await calls(page, 'jev_decision_models')).filter(entry => entry.args.provider === provider).length;
+  await expect(page.locator('#jev-decision-provider')).toHaveValue('typesafe');
+  await expect(page.locator('#jev-aimlapi-key')).toBeHidden();
+  await page.locator('#jev-decision-provider').selectOption('aimlapi');
+  await expect(page.locator('#jev-aimlapi-key')).toBeVisible();
+  await expect(page.locator('#jev-openrouter-key')).toBeHidden();
+  await expect(page.locator('#jev-typesafe-key')).toBeHidden();
+  expect(await models('aimlapi')).toBe(0);
+  await page.locator('#jev-decision-model').focus();
+  await expect.poll(() => models('aimlapi')).toBe(1);
+  await page.locator('#jev-decision-model').selectOption('google/gemini-3.1-flash-lite');
+  await page.locator('#jev-aimlapi-key').fill('fake-aimlapi-test-key');
+  await page.locator('[data-jev-save]').click();
+  await expect.poll(async () => (await calls(page, 'jev_save_configuration')).length).toBe(1);
+  const saved = (await calls(page, 'jev_save_configuration'))[0].args;
+  expect(saved.settings.decisionProvider).toBe('aimlapi'); expect(saved.settings.decisionModel).toBe('google/gemini-3.1-flash-lite');
+  expect(saved.aimlapiKey).toBe('fake-aimlapi-test-key');
+  expect(saved).not.toHaveProperty('openrouterKey');
+  await expect(page.locator('#jev-aimlapi-key')).toHaveValue('');
+});
 test('Local Laya decisions need no key and expose the loopback endpoint', async ({ page }) => {
   await installProbe(page, true);
   await settings(page);

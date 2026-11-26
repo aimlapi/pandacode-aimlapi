@@ -8,10 +8,11 @@ import { errorText } from './error-text';
 export interface JevConfiguration {
   enabled: boolean;
   decisionsEnabled: boolean;
-  decisionProvider: 'typesafe' | 'openrouter' | 'laya';
+  decisionProvider: 'typesafe' | 'openrouter' | 'aimlapi' | 'laya';
   decisionModel: string;
   decisionBaseUrl: string;
   openrouterKeySaved: boolean;
+  aimlapiKeySaved: boolean;
   pythonPath: string;
   chromePath: string;
   textModel: string;
@@ -156,12 +157,12 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
       <p class="jev-privacy">Browser tests send your goal and visible page text to your text model provider, and their decision calls to TypeSafe unless Local Laya is selected below. Decision assistance sends selected task text and diffs to the decision provider you choose; Local Laya keeps those inputs on this device. Reports stay on this device.</p>
       <section class="jev-section"><div class="jev-section-heading"><h3>Connections</h3><span>Usage is billed by your providers</span></div>
         <div class="jev-field-grid">
-          <label>Decision provider<select id="jev-decision-provider"><option value="typesafe">TypeSafe (default)</option><option value="openrouter">OpenRouter</option><option value="laya">Local Laya</option></select></label>
+          <label>Decision provider<select id="jev-decision-provider"><option value="typesafe">TypeSafe (default)</option><option value="openrouter">OpenRouter</option><option value="aimlapi">AI/ML API</option><option value="laya">Local Laya</option></select></label>
           <div class="jev-model-field"><label for="jev-decision-model">Decision model</label><div><select id="jev-decision-model"></select><button type="button" class="jev-text-button" data-jev-models-refresh hidden>Refresh</button></div></div>
           <label data-jev-laya-field hidden>Local decision URL<input id="jev-decision-url" type="url" autocomplete="off" spellcheck="false" maxlength="2048" placeholder="http://127.0.0.1:8000"></label>
         </div>
-        ${keyField('typesafe', 'TypeSafe API key')}${keyField('openrouter', 'OpenRouter API key')}${keyField('text', 'Text model API key')}
-        <p class="jev-hint">PandaCode works without Jev or a TypeSafe key. Optional decision assistance only needs the key for the provider you pick; Local Laya needs no key, it calls your own decision server and fails while it is not running. OpenRouter models are listed only when you open the model menu. Keys are saved privately on this device, outside the keychain. Leave a field empty to keep its saved key.</p>
+        ${keyField('typesafe', 'TypeSafe API key')}${keyField('openrouter', 'OpenRouter API key')}${keyField('aimlapi', 'AI/ML API key')}${keyField('text', 'Text model API key')}
+        <p class="jev-hint">PandaCode works without Jev or a TypeSafe key. Optional decision assistance only needs the key for the provider you pick; Local Laya needs no key, it calls your own decision server and fails while it is not running. OpenRouter and AI/ML API models are listed only when you open the model menu. Keys are saved privately on this device, outside the keychain. Leave a field empty to keep its saved key.</p>
       </section>
       <details class="jev-section jev-advanced" data-jev-browser-runtime><summary>Browser runtime <span class="jev-runtime-badge" role="status">Checking setup…</span>${icon('down')}</summary>
         <p class="jev-hint">Only browser tests need Python 3.12+, Chrome, and a text model key. Decision assistance works without the browser runtime. Jev is installed separately and only runs when testing.</p>
@@ -194,37 +195,40 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
   const provider = () => input('decision-provider') as unknown as HTMLSelectElement;
   const modelSelect = () => query<HTMLSelectElement>('#jev-decision-model');
   const modelCache = new Map<string, { id: string; name: string }[]>();
+  // Providers whose public model catalog is fetched on demand.
+  const catalogName: Record<string, string> = { openrouter: 'OpenRouter', aimlapi: 'AI/ML API' };
+  const catalog = (name: string) => name in catalogName;
   function renderModels(models: { id: string; name: string }[], selected: string) {
     const select = modelSelect();
     const known = models.some(model => model.id === selected);
     const options = [...(selected && !known ? [{ id: selected, name: selected }] : []), ...models];
-    select.innerHTML = (provider().value === 'openrouter' ? '<option value="">Choose a model…</option>' : '') + options.map(model => `<option value="${escape(model.id)}">${escape(model.name === model.id ? model.id : `${model.name} (${model.id})`)}</option>`).join('');
+    select.innerHTML = (catalog(provider().value) ? '<option value="">Choose a model…</option>' : '') + options.map(model => `<option value="${escape(model.id)}">${escape(model.name === model.id ? model.id : `${model.name} (${model.id})`)}</option>`).join('');
     select.value = selected;
-    if (provider().value !== 'openrouter') select.value = options[0]?.id ?? '';
+    if (!catalog(provider().value)) select.value = options[0]?.id ?? '';
   }
-  // TypeSafe's list is built in; OpenRouter's is fetched when the menu opens (or on Refresh), never before.
+  // TypeSafe's list is built in; OpenRouter's and AI/ML API's are fetched when the menu opens (or on Refresh), never before.
   async function loadModels(force = false) {
     const name = provider().value, selected = modelSelect().value || (name === config?.decisionProvider ? config?.decisionModel ?? '' : '');
-    if (name === 'openrouter' && modelCache.has(name) && !force) return;
+    if (catalog(name) && modelCache.has(name) && !force) return;
     try {
-      if (name === 'openrouter') tell('Loading OpenRouter models…');
+      if (catalog(name)) tell(`Loading ${catalogName[name]} models…`);
       const models = await call<{ id: string; name: string }[]>('jev_decision_models', { provider: name });
       if (!view.alive() || provider().value !== name) return;
       modelCache.set(name, models); renderModels(models, selected);
-      if (name === 'openrouter') tell(`${models.length} models support JSON output.`);
+      if (catalog(name)) tell(`${models.length} models support JSON output.`);
     } catch (error) { if (view.alive() && provider().value === name) tell(errorText(error), true); }
   }
   function renderProvider() {
-    const openrouter = provider().value === 'openrouter', laya = provider().value === 'laya';
-    query('[data-jev-models-refresh]').hidden = !openrouter;
+    const name = provider().value, openrouter = name === 'openrouter', aimlapi = name === 'aimlapi', laya = name === 'laya';
+    query('[data-jev-models-refresh]').hidden = !catalog(name);
     query('[data-jev-laya-field]').hidden = !laya;
-    for (const [name, show] of [['typesafe', !openrouter && !laya], ['openrouter', openrouter]] as const) query(`#jev-${name}-key`).closest<HTMLElement>('.jev-key-field')!.hidden = !show;
-    renderModels(modelCache.get(provider().value) ?? [], provider().value === config?.decisionProvider ? config?.decisionModel ?? '' : '');
-    if (!openrouter) void loadModels();
+    for (const [key, show] of [['typesafe', !openrouter && !aimlapi && !laya], ['openrouter', openrouter], ['aimlapi', aimlapi]] as const) query(`#jev-${key}-key`).closest<HTMLElement>('.jev-key-field')!.hidden = !show;
+    renderModels(modelCache.get(name) ?? [], name === config?.decisionProvider ? config?.decisionModel ?? '' : '');
+    if (!catalog(name)) void loadModels();
   }
   function renderKeys() {
-    for (const name of ['typesafe', 'openrouter', 'text']) {
-      const saved = name === 'typesafe' ? config?.typesafeKeySaved : name === 'openrouter' ? config?.openrouterKeySaved : config?.textKeySaved;
+    for (const name of ['typesafe', 'openrouter', 'aimlapi', 'text']) {
+      const saved = name === 'typesafe' ? config?.typesafeKeySaved : name === 'openrouter' ? config?.openrouterKeySaved : name === 'aimlapi' ? config?.aimlapiKeySaved : config?.textKeySaved;
       query(`[data-jev-key-status="${name}"]`).textContent = removed.has(name) ? 'Will be removed on save' : saved ? 'Key saved' : 'No saved key';
       query<HTMLButtonElement>(`[data-jev-remove-key="${name}"]`).hidden = !saved || removed.has(name);
       input(`${name}-key`).placeholder = saved && !removed.has(name) ? 'Replace saved key' : 'Enter API key';
@@ -254,7 +258,7 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
     if (!config) return;
     const settings = { enabled: input('enabled').checked, decisionsEnabled: input('decisions-enabled').checked, decisionProvider: provider().value, decisionModel: modelSelect().value, decisionBaseUrl: input('decision-url').value.trim(), pythonPath: input('python-path').value.trim(), chromePath: input('chrome-path').value.trim(), textModel: input('text-model').value.trim(), textBaseUrl: input('text-base').value.trim() };
     const args: Record<string, unknown> = { settings };
-    if (!preview) for (const [name, field] of [['typesafe', 'typesafeKey'], ['openrouter', 'openrouterKey'], ['text', 'textKey']]) {
+    if (!preview) for (const [name, field] of [['typesafe', 'typesafeKey'], ['openrouter', 'openrouterKey'], ['aimlapi', 'aimlapiKey'], ['text', 'textKey']]) {
       const value = input(`${name}-key`).value.trim();
       if (value || removed.has(name)) args[field] = value;
       input(`${name}-key`).value = '';
@@ -268,7 +272,7 @@ export async function showJevSettings(dialog: HTMLDialogElement): Promise<void> 
     });
   });
   provider().addEventListener('change', renderProvider);
-  const open = () => { if (provider().value === 'openrouter') void loadModels(); };
+  const open = () => { if (catalog(provider().value)) void loadModels(); };
   modelSelect().addEventListener('pointerdown', open); modelSelect().addEventListener('focus', open);
   modelSelect().addEventListener('keydown', event => { if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === ' ') open(); });
   query('[data-jev-models-refresh]').addEventListener('click', () => { void loadModels(true); });
